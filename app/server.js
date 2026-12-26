@@ -84,6 +84,10 @@ function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
 }
 
+function isDevToolsProbe(urlPath) {
+    return urlPath === '/.well-known/appspecific/com.chrome.devtools.json';
+}
+
 function broadcastManifestUpdate() {
     const payload = `event: sync\ndata: ${JSON.stringify({ version: manifest.version, count: manifest.items.length })}\n\n`;
     for (const res of sseClients) {
@@ -280,6 +284,11 @@ function sendCachedWebp(req, res, cachePath, errorLabel) {
         });
         if (res.headersSent || res.writableEnded || res.destroyed) return;
 
+        if (!fs.existsSync(cachePath)) {
+            res.status(404).end();
+            return;
+        }
+
         const stream = fs.createReadStream(cachePath);
         stream.on('error', (streamErr) => {
             console.error(`[${errorLabel}] stream fallback failed:`, streamErr);
@@ -355,7 +364,9 @@ function createKioskApp() {
     });
 
     app.use((req, res) => {
-        console.warn('[kiosk] 404:', req.method, req.originalUrl);
+        if (!isDevToolsProbe(req.originalUrl)) {
+            console.warn('[kiosk] 404:', req.method, req.originalUrl);
+        }
         res.status(404).send('Not found');
     });
 
@@ -423,7 +434,10 @@ function createAdminApp() {
         (req, res, next) => {
             uploadInProgress = true;
             req.snapshotHashes = new Set(libraryHashes);
+            let released = false;
             const release = () => {
+                if (released) return;
+                released = true;
                 uploadInProgress = false;
             };
             res.once('finish', release);
@@ -431,6 +445,11 @@ function createAdminApp() {
             upload.any()(req, res, (err) => {
                 if (err) {
                     release();
+                    console.error('[admin] multer upload error:', {
+                        code: err.code,
+                        field: err.field,
+                        message: err.message
+                    });
                     return next(err);
                 }
                 next();
@@ -461,6 +480,12 @@ function createAdminApp() {
                 await rebuildManifest({ force: true });
             }
 
+            if (duplicates.length > 0) {
+                console.log(
+                    '[admin] Sample duplicates:',
+                    duplicates.slice(0, 10).map((d) => `${d.originalName} (${d.sha256.slice(0, 8)})`)
+                );
+            }
             console.log(`[admin] Upload complete: ${uploaded.length} uploaded, ${duplicates.length} duplicate(s)`);
             res.status(201).json({
                 ok: true,
@@ -489,7 +514,9 @@ function createAdminApp() {
     });
 
     app.use((req, res) => {
-        console.warn('[admin] 404:', req.method, req.originalUrl);
+        if (!isDevToolsProbe(req.originalUrl)) {
+            console.warn('[admin] 404:', req.method, req.originalUrl);
+        }
         res.status(404).json({ error: 'Not found' });
     });
 
