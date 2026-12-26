@@ -2,6 +2,8 @@
 <html lang="en">
 
 <head>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="apple-touch-icon" href="/icon.png">
     <meta charset="UTF-8">
     <meta name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
@@ -47,7 +49,8 @@
             opacity: 0;
             transition: opacity 1.2s ease-in-out, transform 0.15s ease-out;
             will-change: opacity, transform;
-            transform-origin: center center;
+            transform-origin: 0 0;
+            /* Anchored at top-left for predictable math */
         }
 
         .layer.visible {
@@ -79,8 +82,15 @@
     </div>
 
     <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/sw.js')
+                    .catch(err => console.error('SW registration failed:', err));
+            });
+        }
+
         const SLIDE_INTERVAL_MS = 45000;
-        const SWIPE_THRESHOLD_PX = 25; // More responsive threshold
+        const SWIPE_THRESHOLD_PX = 25;
         const params = new URLSearchParams(window.location.search);
         const authToken = params.get('authentication') || '';
 
@@ -128,7 +138,10 @@
         let panY = 0;
         let startPanX = 0;
         let startPanY = 0;
+
         let initialPinchDist = null;
+        let initialPinchCenter = { x: 0, y: 0 };
+
         let isDragging = false;
         let isSwiping = false;
 
@@ -154,8 +167,11 @@
 
         function updateTransform() {
             if (!activeLayer) return;
-            const currentPanX = scale === 1 ? swipeDeltaX : panX;
-            activeLayer.style.transform = `translate(${currentPanX}px, ${panY}px) scale(${scale})`;
+            if (scale === 1) {
+                activeLayer.style.transform = `translate(${swipeDeltaX}px, 0px) scale(1)`;
+            } else {
+                activeLayer.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            }
         }
 
         function nextPhoto() {
@@ -171,7 +187,7 @@
                 history.push(items.find(i => i.id === currentPhotoId));
                 if (history.length > 50) history.shift();
             }
-            http://localhost:8080/api/photo/8c2f213d259fe0da?w=1424&h=636&q=85     return next;
+            return next;
         }
 
         function prevPhoto() {
@@ -269,6 +285,8 @@
                 activeLayer.classList.add('dragging');
 
                 initialPinchDist = getDistance(e.touches[0], e.touches[1]);
+                initialPinchCenter = getCenter(e.touches[0], e.touches[1]);
+
                 startScale = scale;
                 startPanX = panX;
                 startPanY = panY;
@@ -286,7 +304,6 @@
                     panY = startPanY + dy;
                     updateTransform();
                 } else if (isSwiping && scale === 1) {
-                    // Provide immediate visual feedback for swiping
                     if (Math.abs(dx) > Math.abs(dy)) {
                         e.preventDefault();
                         swipeDeltaX = dx;
@@ -296,21 +313,19 @@
             } else if (e.touches.length === 2) {
                 e.preventDefault();
                 const dist = getDistance(e.touches[0], e.touches[1]);
-                const rawCenter = getCenter(e.touches[0], e.touches[1]);
+                const currentCenter = getCenter(e.touches[0], e.touches[1]);
 
-                // Calculate center relative to the active layer's actual bounding box
-                const rect = activeLayer.getBoundingClientRect();
-                const centerWithinElement = {
-                    x: rawCenter.x - rect.left,
-                    y: rawCenter.y - rect.top
-                };
-
+                // Calculate new scale
                 const newScale = Math.max(1, Math.min(startScale * (dist / initialPinchDist), 5));
-                const scaleFactor = newScale / scale;
 
-                // Correct focal point zoom math
-                panX = rawCenter.x - (rawCenter.x - panX) * scaleFactor;
-                panY = rawCenter.y - (rawCenter.y - panY) * scaleFactor;
+                // Vector from top-left origin to initial pinch center under start transform
+                // (initialPinchCenter.x - startPanX) / startScale gives the unscaled coordinate point
+                const originX = (initialPinchCenter.x - startPanX) / startScale;
+                const originY = (initialPinchCenter.y - startPanY) / startScale;
+
+                // New pan position keeps that exact coordinate point under currentCenter
+                panX = currentCenter.x - originX * newScale;
+                panY = currentCenter.y - originY * newScale;
 
                 scale = newScale;
                 if (scale === 1) {
@@ -333,7 +348,6 @@
                             restartSlideshow('prev');
                         }
                     } else {
-                        // Snap back if threshold not met
                         swipeDeltaX = 0;
                         updateTransform();
                     }

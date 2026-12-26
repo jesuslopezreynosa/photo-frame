@@ -312,6 +312,10 @@ function requireOptionalAppToken(req, res, next) {
 function createKioskApp() {
     const app = express();
     app.disable('x-powered-by');
+
+    // SERVE STATIC ASSETS FOR PWA (manifest, sw.js, icons)
+    app.use(express.static(CONFIG.publicDir));
+
     app.use(requireOptionalAppToken);
 
     app.get('/favicon.ico', (_req, res) => res.status(204).end());
