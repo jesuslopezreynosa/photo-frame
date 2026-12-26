@@ -8,25 +8,28 @@ services:
             ADMIN_PORT: "8081"
             PHOTOS_DIR: "/data/photos"
             CACHE_DIR: "/data/cache"
+            UPLOAD_STAGING_DIR: "/data/staging"
             NPM_CONFIG_CACHE: "/data/.npm-cache"
-            FRAME_KIOSK_TOKEN: "REPLACE_WITH_LONG_RANDOM_TOKEN"
+            FRAME_KIOSK_TOKEN: "${FRAME_KIOSK_TOKEN:?FRAME_KIOSK_TOKEN is required}"
             MAX_UPLOAD_MB: "30"
         command:
             - sh
             - -c
             - |
                 set -eu
-                mkdir -p /data/photos /data/cache /data/.npm-cache /app/node_modules
-                if [ ! -f /app/node_modules/.install-stamp ] || [ /app/package.json -nt /app/node_modules/.install-stamp ]; then
-                  npm install --omit=dev --no-audit --no-fund
-                  touch /app/node_modules/.install-stamp
+                mkdir -p /data/photos /data/cache /data/staging /data/.npm-cache /tmp/photoframe-modules
+                if [ ! -f /tmp/photoframe-modules/.install-stamp ] || [ /app/package.json -nt /tmp/photoframe-modules/.install-stamp ]; then
+                  npm --prefix /tmp/photoframe-modules install --omit=dev --no-audit --no-fund /app
+                  touch /tmp/photoframe-modules/.install-stamp
                 fi
+                ln -sfn /tmp/photoframe-modules/node_modules /app/node_modules
                 exec node /app/server.js
         ports:
             - "8080:8080"
             - "8081:8081"
         volumes:
-            - /mnt/tank/apps/photoframe/app:/app
+            - /mnt/tank/apps/photoframe/app:/app:ro
             - /mnt/tank/apps/photoframe/photos:/data/photos
             - /mnt/tank/apps/photoframe/cache:/data/cache
+            - /mnt/tank/apps/photoframe/staging:/data/staging
         restart: unless-stopped

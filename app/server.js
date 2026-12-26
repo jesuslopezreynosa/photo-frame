@@ -12,12 +12,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const CLI_ARGS = new Set(process.argv.slice(2));
-const IS_DEV =
-    process.env.DEV_MODE === 'true' ||
-    process.env.DEV_MODE === '1' ||
-    CLI_ARGS.has('--dev');
+const IS_DEV = process.env.DEV_MODE === 'true' || process.env.DEV_MODE === '1' || CLI_ARGS.has('--dev');
 
 const DEV_DATA_ROOT = path.join(__dirname, '.dev-data');
+const PHOTO_ID_RE = /^[a-f0-9]{16}$/;
 
 const CONFIG = Object.freeze({
     isDev: IS_DEV,
@@ -51,9 +49,13 @@ let idToFile = new Map();
 let libraryHashes = new Set();
 const sseClients = new Set();
 let rescanTimer = null;
-let rebuildPromise = null;
-let rebuildQueued = false;
-let uploadInProgress = false;
+let mutationQueue = Promise.resolve();
+
+function runSerialized(fn) {
+    const next = mutationQueue.then(fn, fn);
+    mutationQueue = next.catch(() => { });
+    return next;
+}
 
 async function ensureDirectories() {
     await fsp.mkdir(CONFIG.photosDir, { recursive: true });
@@ -105,93 +107,79 @@ function hashFile(filePath) {
     });
 }
 
-async function rebuildManifest({ force = false } = {}) {
-    if (uploadInProgress && !force) {
-        rebuildQueued = true;
+async function rebuildManifestUnlocked() {
+    let entries;
+    try {
+        entries = await fsp.readdir(CONFIG.photosDir, { withFileTypes: true });
+    } catch (err) {
+        console.error('[manifest] Failed to read photosDir; keeping current manifest:', err.message);
         return manifest;
     }
 
-    if (rebuildPromise) {
-        rebuildQueued = true;
-        return rebuildPromise;
-    }
+    const nextItems = [];
+    const nextMap = new Map();
+    const nextHashes = new Set();
+    const hashToFirstId = new Map();
+    let skipped = 0;
 
-    rebuildPromise = (async () => {
-        do {
-            rebuildQueued = false;
-            let entries;
-            try {
-                entries = await fsp.readdir(CONFIG.photosDir, { withFileTypes: true });
-            } catch (err) {
-                console.error('[manifest] Failed to read photosDir; keeping current manifest:', err.message);
+    for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!CONFIG.allowedExtensions.has(ext)) continue;
+
+        const fullPath = path.join(CONFIG.photosDir, entry.name);
+        try {
+            const stat = await fsp.stat(fullPath);
+            if (stat.size === 0) {
+                skipped++;
+                console.warn(`[manifest] Skipping 0-byte file: ${entry.name}`);
                 continue;
             }
-
-            const nextItems = [];
-            const nextMap = new Map();
-            const nextHashes = new Set();
-            const hashToFirstId = new Map();
-            let skipped = 0;
-
-            for (const entry of entries) {
-                if (!entry.isFile()) continue;
-                const ext = path.extname(entry.name).toLowerCase();
-                if (!CONFIG.allowedExtensions.has(ext)) continue;
-
-                const fullPath = path.join(CONFIG.photosDir, entry.name);
-                try {
-                    const stat = await fsp.stat(fullPath);
-                    if (stat.size === 0) {
-                        skipped++;
-                        console.warn(`[manifest] Skipping 0-byte file: ${entry.name}`);
-                        continue;
-                    }
-                    const meta = await sharp(fullPath, { failOn: 'none' }).metadata();
-                    const contentHash = await hashFile(fullPath);
-                    const id = generatePhotoId(entry.name);
-                    const duplicateOf = hashToFirstId.get(contentHash) || null;
-                    if (!duplicateOf) {
-                        hashToFirstId.set(contentHash, id);
-                    }
-                    const orientation = (meta.width && meta.height)
-                        ? (meta.width >= meta.height ? 'landscape' : 'portrait')
-                        : 'unknown';
-
-                    nextMap.set(id, { filename: entry.name, fullPath });
-                    nextHashes.add(contentHash);
-                    nextItems.push({
-                        id,
-                        filename: entry.name,
-                        contentHash,
-                        duplicateOf,
-                        width: meta.width || null,
-                        height: meta.height || null,
-                        orientation,
-                        sizeBytes: stat.size,
-                        updatedAt: stat.mtime.toISOString()
-                    });
-                } catch (err) {
-                    skipped++;
-                    console.error(`[manifest] Skipping unreadable image ${entry.name}:`, err.message);
-                }
+            const meta = await sharp(fullPath, { failOn: 'none' }).metadata();
+            const contentHash = await hashFile(fullPath);
+            const id = generatePhotoId(entry.name);
+            const duplicateOf = hashToFirstId.get(contentHash) || null;
+            if (!duplicateOf) {
+                hashToFirstId.set(contentHash, id);
             }
+            const orientation = (meta.width && meta.height)
+                ? (meta.width >= meta.height ? 'landscape' : 'portrait')
+                : 'unknown';
 
-            nextItems.sort((a, b) => a.filename.localeCompare(b.filename));
-            idToFile = nextMap;
-            libraryHashes = nextHashes;
-            manifest = {
-                version: crypto.createHash('sha256').update(JSON.stringify(nextItems)).digest('hex').slice(0, 12),
-                items: nextItems
-            };
+            nextMap.set(id, { filename: entry.name, fullPath });
+            nextHashes.add(contentHash);
+            nextItems.push({
+                id,
+                filename: entry.name,
+                contentHash,
+                duplicateOf,
+                width: meta.width || null,
+                height: meta.height || null,
+                orientation,
+                sizeBytes: stat.size,
+                updatedAt: stat.mtime.toISOString()
+            });
+        } catch (err) {
+            skipped++;
+            console.error(`[manifest] Skipping unreadable image ${entry.name}:`, err.message);
+        }
+    }
 
-            console.log(`[manifest] Rebuilt: ${nextItems.length} valid, ${skipped} skipped, version=${manifest.version}`);
-            broadcastManifestUpdate();
-        } while (rebuildQueued);
-    })().finally(() => {
-        rebuildPromise = null;
-    });
+    nextItems.sort((a, b) => a.filename.localeCompare(b.filename));
+    idToFile = nextMap;
+    libraryHashes = nextHashes;
+    manifest = {
+        version: crypto.createHash('sha256').update(JSON.stringify(nextItems)).digest('hex').slice(0, 12),
+        items: nextItems
+    };
 
-    return rebuildPromise;
+    console.log(`[manifest] Rebuilt: ${nextItems.length} valid, ${skipped} skipped, version=${manifest.version}`);
+    broadcastManifestUpdate();
+    return manifest;
+}
+
+function rebuildManifest() {
+    return runSerialized(rebuildManifestUnlocked);
 }
 
 function scheduleRebuild() {
@@ -224,6 +212,8 @@ async function moveFile(srcPath, destPath) {
 async function getResizedImagePath(id, requestedWidth, requestedHeight, quality, allowRetry = true) {
     const rawId = String(id || '');
     const cleanId = rawId.replace(/\.(webp|jpg|jpeg|png)$/i, '');
+    if (!PHOTO_ID_RE.test(cleanId)) return null;
+
     let entry = idToFile.get(cleanId);
 
     if (!entry && allowRetry) {
@@ -263,7 +253,7 @@ async function getResizedImagePath(id, requestedWidth, requestedHeight, quality,
         return finalStat.size > 0 ? cachePath : null;
     } catch (err) {
         await fsp.unlink(tempPath).catch(() => { });
-        console.error(`[cache] sharp/rename failed for id=${cleanId} source=${entry.fullPath} cache=${cachePath}:`, err);
+        console.error(`[cache] sharp/rename failed for id=${cleanId}:`, err);
         throw err;
     }
 }
@@ -275,12 +265,10 @@ function sendCachedWebp(req, res, cachePath, errorLabel) {
         if (!err) return;
         console.error(`[${errorLabel}] sendFile failed`, {
             url: req.originalUrl,
-            cachePath,
             headersSent: res.headersSent,
             writableEnded: res.writableEnded,
             code: err.code,
-            statusCode: err.statusCode,
-            message: err.message
+            statusCode: err.statusCode
         });
         if (res.headersSent || res.writableEnded || res.destroyed) return;
 
@@ -298,13 +286,16 @@ function sendCachedWebp(req, res, cachePath, errorLabel) {
     });
 }
 
-function requireOptionalAppToken(req, res, next) {
-    if (!CONFIG.kioskToken) return next();
+function requireKioskToken(req, res, next) {
+    if (!CONFIG.kioskToken && CONFIG.isDev) return next();
+    if (!CONFIG.kioskToken) {
+        return res.status(401).type('text/plain').send('Unauthorized');
+    }
     const provided = typeof req.query.authentication === 'string' ? req.query.authentication : '';
-    const expectedBuf = Buffer.from(CONFIG.kioskToken);
-    const providedBuf = Buffer.from(provided);
+    const expectedBuf = Buffer.from(CONFIG.kioskToken, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
     if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
-        return res.status(401).send('Unauthorized');
+        return res.status(401).type('text/plain').send('Unauthorized');
     }
     next();
 }
@@ -313,10 +304,9 @@ function createKioskApp() {
     const app = express();
     app.disable('x-powered-by');
 
-    // SERVE STATIC ASSETS FOR PWA (manifest, sw.js, icons)
-    app.use(express.static(CONFIG.publicDir));
-
-    app.use(requireOptionalAppToken);
+    // Enforce token gate before serving any static PWA assets.
+    app.use(requireKioskToken);
+    app.use(express.static(CONFIG.publicDir, { index: false, dotfiles: 'ignore' }));
 
     app.get('/favicon.ico', (_req, res) => res.status(204).end());
 
@@ -324,8 +314,8 @@ function createKioskApp() {
         const filePath = path.join(CONFIG.publicDir, 'kiosk.html');
         res.sendFile(filePath, (err) => {
             if (err && !res.headersSent) {
-                console.error('[kiosk] kiosk.html sendFile error:', filePath, err);
-                res.status(404).send('kiosk.html not found');
+                console.error('[kiosk] kiosk.html sendFile error:', err);
+                res.status(404).type('text/plain').send('Not found');
             }
         });
     });
@@ -338,11 +328,11 @@ function createKioskApp() {
     app.get('/api/photo/:id', async (req, res) => {
         try {
             const cachePath = await getResizedImagePath(req.params.id, req.query.w, req.query.h, req.query.q);
-            if (!cachePath) return res.status(404).send('Not found');
+            if (!cachePath) return res.status(404).type('text/plain').send('Not found');
             sendCachedWebp(req, res, cachePath, 'Image serve error');
         } catch (err) {
             console.error('[kiosk] /api/photo error:', req.originalUrl, err);
-            if (!res.headersSent) res.status(500).send('Image processing failed');
+            if (!res.headersSent) res.status(500).type('text/plain').send('Image processing failed');
         }
     });
 
@@ -371,7 +361,12 @@ function createKioskApp() {
         if (!isDevToolsProbe(req.originalUrl)) {
             console.warn('[kiosk] 404:', req.method, req.originalUrl);
         }
-        res.status(404).send('Not found');
+        res.status(404).type('text/plain').send('Not found');
+    });
+
+    app.use((err, req, res, _next) => {
+        console.error('[kiosk] error middleware:', req.method, req.originalUrl, err);
+        if (!res.headersSent) res.status(500).type('text/plain').send('Internal error');
     });
 
     return app;
@@ -411,8 +406,8 @@ function createAdminApp() {
         const filePath = path.join(CONFIG.publicDir, 'admin.html');
         res.sendFile(filePath, (err) => {
             if (err && !res.headersSent) {
-                console.error('[admin] admin.html sendFile error:', filePath, err);
-                res.status(404).json({ error: 'admin.html not found' });
+                console.error('[admin] admin.html sendFile error:', err);
+                res.status(404).json({ error: 'Not found' });
             }
         });
     });
@@ -436,19 +431,8 @@ function createAdminApp() {
     app.post(
         '/api/upload',
         (req, res, next) => {
-            uploadInProgress = true;
-            req.snapshotHashes = new Set(libraryHashes);
-            let released = false;
-            const release = () => {
-                if (released) return;
-                released = true;
-                uploadInProgress = false;
-            };
-            res.once('finish', release);
-            res.once('close', release);
             upload.any()(req, res, (err) => {
                 if (err) {
-                    release();
                     console.error('[admin] multer upload error:', {
                         code: err.code,
                         field: err.field,
@@ -461,29 +445,32 @@ function createAdminApp() {
         },
         async (req, res) => {
             const files = Array.isArray(req.files) ? req.files : [];
-            const knownHashes = req.snapshotHashes || new Set(libraryHashes);
-            const seenInBatch = new Set();
-            const uploaded = [];
-            const duplicates = [];
+            const result = await runSerialized(async () => {
+                const seenInBatch = new Set();
+                const uploaded = [];
+                const duplicates = [];
 
-            try {
-                for (const file of files) {
-                    const digest = await hashFile(file.path);
-                    if (knownHashes.has(digest) || seenInBatch.has(digest)) {
-                        await fsp.unlink(file.path).catch(() => { });
-                        duplicates.push({ originalName: file.originalname, sha256: digest });
-                        continue;
+                try {
+                    for (const file of files) {
+                        const digest = await hashFile(file.path);
+                        if (libraryHashes.has(digest) || seenInBatch.has(digest)) {
+                            await fsp.unlink(file.path).catch(() => { });
+                            duplicates.push({ originalName: file.originalname, sha256: digest });
+                            continue;
+                        }
+                        seenInBatch.add(digest);
+                        const destPath = path.join(CONFIG.photosDir, file.filename);
+                        await moveFile(file.path, destPath);
+                        uploaded.push({ originalName: file.originalname, filename: file.filename, sha256: digest });
                     }
-                    seenInBatch.add(digest);
-                    const destPath = path.join(CONFIG.photosDir, file.filename);
-                    await moveFile(file.path, destPath);
-                    uploaded.push({ originalName: file.originalname, filename: file.filename, sha256: digest });
+                } finally {
+                    await rebuildManifestUnlocked();
                 }
-            } finally {
-                uploadInProgress = false;
-                await rebuildManifest({ force: true });
-            }
 
+                return { uploaded, duplicates };
+            });
+
+            const { uploaded, duplicates } = result;
             if (duplicates.length > 0) {
                 console.log(
                     '[admin] Sample duplicates:',
@@ -503,17 +490,30 @@ function createAdminApp() {
     );
 
     app.delete('/api/photos/:id', async (req, res) => {
-        const entry = idToFile.get(req.params.id);
-        if (!entry) return res.status(404).json({ error: 'Photo not found' });
+        const photoId = req.params.id;
+        if (!PHOTO_ID_RE.test(photoId)) {
+            return res.status(400).json({ error: 'Invalid photo ID' });
+        }
 
-        await fsp.unlink(entry.fullPath).catch(() => { });
-        await purgeCacheForId(req.params.id);
-        await rebuildManifest();
+        const deleted = await runSerialized(async () => {
+            const entry = idToFile.get(photoId);
+            if (!entry) return false;
+
+            await fsp.unlink(entry.fullPath).catch(() => { });
+            await purgeCacheForId(photoId);
+            await rebuildManifestUnlocked();
+            return true;
+        });
+
+        if (!deleted) {
+            return res.status(404).json({ error: 'Photo not found' });
+        }
+
         res.json({ ok: true, version: manifest.version });
     });
 
     app.post('/api/rescan', async (_req, res) => {
-        await rebuildManifest({ force: true });
+        await rebuildManifest();
         res.json({ ok: true, count: manifest.items.length, version: manifest.version });
     });
 
@@ -527,7 +527,7 @@ function createAdminApp() {
     app.use((err, req, res, _next) => {
         const status = Number(err.status || err.statusCode) || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 400);
         console.error('[admin] error middleware:', req.method, req.originalUrl, err);
-        if (!res.headersSent) res.status(status).json({ error: err.message });
+        if (!res.headersSent) res.status(status).json({ error: status >= 500 ? 'Internal server error' : err.message });
     });
 
     return app;
@@ -535,7 +535,7 @@ function createAdminApp() {
 
 async function start() {
     await ensureDirectories();
-    await rebuildManifest({ force: true });
+    await rebuildManifest();
 
     chokidar
         .watch(CONFIG.photosDir, { ignoreInitial: true, depth: 0 })
