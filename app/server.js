@@ -31,6 +31,10 @@ const CONFIG = Object.freeze({
         process.env.CACHE_DIR ||
         (IS_DEV ? path.join(DEV_DATA_ROOT, 'cache') : '/data/cache')
     ),
+    uploadStagingDir: path.resolve(
+        process.env.UPLOAD_STAGING_DIR ||
+        (IS_DEV ? path.join(DEV_DATA_ROOT, 'staging') : '/data/staging')
+    ),
     publicDir: path.resolve(__dirname, 'public'),
     kioskToken: process.env.FRAME_KIOSK_TOKEN || '',
     maxUploadBytes: Number(process.env.MAX_UPLOAD_MB || 30) * 1024 * 1024,
@@ -44,17 +48,22 @@ const CONFIG = Object.freeze({
 
 let manifest = { version: Date.now().toString(), items: [] };
 let idToFile = new Map();
+let libraryHashes = new Set();
 const sseClients = new Set();
 let rescanTimer = null;
 let rebuildPromise = null;
+let rebuildQueued = false;
+let uploadInProgress = false;
 
 async function ensureDirectories() {
     await fsp.mkdir(CONFIG.photosDir, { recursive: true });
     await fsp.mkdir(CONFIG.cacheDir, { recursive: true });
+    await fsp.mkdir(CONFIG.uploadStagingDir, { recursive: true });
     console.log('[config]', {
         isDev: CONFIG.isDev,
         photosDir: CONFIG.photosDir,
         cacheDir: CONFIG.cacheDir,
+        uploadStagingDir: CONFIG.uploadStagingDir,
         publicDir: CONFIG.publicDir
     });
 }
@@ -82,61 +91,98 @@ function broadcastManifestUpdate() {
     }
 }
 
-async function rebuildManifest() {
+function hashFile(filePath) {
+    return new Promise((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const stream = fs.createReadStream(filePath);
+        stream.on('error', reject);
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('end', () => resolve(hash.digest('hex')));
+    });
+}
+
+async function rebuildManifest({ force = false } = {}) {
+    if (uploadInProgress && !force) {
+        rebuildQueued = true;
+        return manifest;
+    }
+
     if (rebuildPromise) {
+        rebuildQueued = true;
         return rebuildPromise;
     }
 
     rebuildPromise = (async () => {
-        const entries = await fsp.readdir(CONFIG.photosDir, { withFileTypes: true });
-        const nextItems = [];
-        const nextMap = new Map();
-        let skipped = 0;
-
-        for (const entry of entries) {
-            if (!entry.isFile()) continue;
-            const ext = path.extname(entry.name).toLowerCase();
-            if (!CONFIG.allowedExtensions.has(ext)) continue;
-
-            const fullPath = path.join(CONFIG.photosDir, entry.name);
+        do {
+            rebuildQueued = false;
+            let entries;
             try {
-                const stat = await fsp.stat(fullPath);
-                if (stat.size === 0) {
-                    skipped++;
-                    console.warn(`[manifest] Skipping 0-byte file: ${entry.name}`);
-                    continue;
-                }
-                const meta = await sharp(fullPath, { failOn: 'none' }).metadata();
-                const id = generatePhotoId(entry.name);
-                const orientation = (meta.width && meta.height)
-                    ? (meta.width >= meta.height ? 'landscape' : 'portrait')
-                    : 'unknown';
-
-                nextMap.set(id, { filename: entry.name, fullPath });
-                nextItems.push({
-                    id,
-                    filename: entry.name,
-                    width: meta.width || null,
-                    height: meta.height || null,
-                    orientation,
-                    sizeBytes: stat.size,
-                    updatedAt: stat.mtime.toISOString()
-                });
+                entries = await fsp.readdir(CONFIG.photosDir, { withFileTypes: true });
             } catch (err) {
-                skipped++;
-                console.error(`[manifest] Skipping unreadable image ${entry.name}:`, err.message);
+                console.error('[manifest] Failed to read photosDir; keeping current manifest:', err.message);
+                continue;
             }
-        }
 
-        nextItems.sort((a, b) => a.filename.localeCompare(b.filename));
-        idToFile = nextMap;
-        manifest = {
-            version: crypto.createHash('sha256').update(JSON.stringify(nextItems)).digest('hex').slice(0, 12),
-            items: nextItems
-        };
+            const nextItems = [];
+            const nextMap = new Map();
+            const nextHashes = new Set();
+            const hashToFirstId = new Map();
+            let skipped = 0;
 
-        console.log(`[manifest] Rebuilt: ${nextItems.length} valid, ${skipped} skipped, version=${manifest.version}`);
-        broadcastManifestUpdate();
+            for (const entry of entries) {
+                if (!entry.isFile()) continue;
+                const ext = path.extname(entry.name).toLowerCase();
+                if (!CONFIG.allowedExtensions.has(ext)) continue;
+
+                const fullPath = path.join(CONFIG.photosDir, entry.name);
+                try {
+                    const stat = await fsp.stat(fullPath);
+                    if (stat.size === 0) {
+                        skipped++;
+                        console.warn(`[manifest] Skipping 0-byte file: ${entry.name}`);
+                        continue;
+                    }
+                    const meta = await sharp(fullPath, { failOn: 'none' }).metadata();
+                    const contentHash = await hashFile(fullPath);
+                    const id = generatePhotoId(entry.name);
+                    const duplicateOf = hashToFirstId.get(contentHash) || null;
+                    if (!duplicateOf) {
+                        hashToFirstId.set(contentHash, id);
+                    }
+                    const orientation = (meta.width && meta.height)
+                        ? (meta.width >= meta.height ? 'landscape' : 'portrait')
+                        : 'unknown';
+
+                    nextMap.set(id, { filename: entry.name, fullPath });
+                    nextHashes.add(contentHash);
+                    nextItems.push({
+                        id,
+                        filename: entry.name,
+                        contentHash,
+                        duplicateOf,
+                        width: meta.width || null,
+                        height: meta.height || null,
+                        orientation,
+                        sizeBytes: stat.size,
+                        updatedAt: stat.mtime.toISOString()
+                    });
+                } catch (err) {
+                    skipped++;
+                    console.error(`[manifest] Skipping unreadable image ${entry.name}:`, err.message);
+                }
+            }
+
+            nextItems.sort((a, b) => a.filename.localeCompare(b.filename));
+            idToFile = nextMap;
+            libraryHashes = nextHashes;
+            manifest = {
+                version: crypto.createHash('sha256').update(JSON.stringify(nextItems)).digest('hex').slice(0, 12),
+                items: nextItems
+            };
+
+            console.log(`[manifest] Rebuilt: ${nextItems.length} valid, ${skipped} skipped, version=${manifest.version}`);
+            broadcastManifestUpdate();
+        } while (rebuildQueued);
     })().finally(() => {
         rebuildPromise = null;
     });
@@ -159,6 +205,16 @@ async function purgeCacheForId(id) {
             .filter((name) => name.startsWith(prefix))
             .map((name) => fsp.unlink(path.join(CONFIG.cacheDir, name)).catch(() => { }))
     );
+}
+
+async function moveFile(srcPath, destPath) {
+    try {
+        await fsp.rename(srcPath, destPath);
+    } catch (err) {
+        if (err.code !== 'EXDEV') throw err;
+        await fsp.copyFile(srcPath, destPath);
+        await fsp.unlink(srcPath).catch(() => { });
+    }
 }
 
 async function getResizedImagePath(id, requestedWidth, requestedHeight, quality, allowRetry = true) {
@@ -222,19 +278,14 @@ function sendCachedWebp(req, res, cachePath, errorLabel) {
             statusCode: err.statusCode,
             message: err.message
         });
-        if (res.headersSent) return;
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
 
-        try {
-            const stream = fs.createReadStream(cachePath);
-            stream.on('error', (streamErr) => {
-                console.error(`[${errorLabel}] stream fallback failed:`, streamErr);
-                if (!res.headersSent) res.status(404).end();
-            });
-            stream.pipe(res);
-        } catch (fallbackErr) {
-            console.error(`[${errorLabel}] fallback threw:`, fallbackErr);
-            res.status(err.statusCode || 404).end();
-        }
+        const stream = fs.createReadStream(cachePath);
+        stream.on('error', (streamErr) => {
+            console.error(`[${errorLabel}] stream fallback failed:`, streamErr);
+            if (!res.headersSent && !res.writableEnded) res.status(404).end();
+        });
+        stream.pipe(res);
     });
 }
 
@@ -317,7 +368,7 @@ function createAdminApp() {
     app.use(express.json());
 
     const storage = multer.diskStorage({
-        destination: (_req, _file, cb) => cb(null, CONFIG.photosDir),
+        destination: (_req, _file, cb) => cb(null, CONFIG.uploadStagingDir),
         filename: (_req, file, cb) => cb(null, sanitizeFilename(file.originalname))
     });
 
@@ -367,12 +418,60 @@ function createAdminApp() {
         }
     });
 
-    app.post('/api/upload', upload.any(), async (req, res) => {
-        const count = Array.isArray(req.files) ? req.files.length : 0;
-        console.log(`[admin] Uploaded ${count} file(s); rebuilding manifest`);
-        await rebuildManifest();
-        res.status(201).json({ ok: true, count: manifest.items.length, version: manifest.version });
-    });
+    app.post(
+        '/api/upload',
+        (req, res, next) => {
+            uploadInProgress = true;
+            req.snapshotHashes = new Set(libraryHashes);
+            const release = () => {
+                uploadInProgress = false;
+            };
+            res.once('finish', release);
+            res.once('close', release);
+            upload.any()(req, res, (err) => {
+                if (err) {
+                    release();
+                    return next(err);
+                }
+                next();
+            });
+        },
+        async (req, res) => {
+            const files = Array.isArray(req.files) ? req.files : [];
+            const knownHashes = req.snapshotHashes || new Set(libraryHashes);
+            const seenInBatch = new Set();
+            const uploaded = [];
+            const duplicates = [];
+
+            try {
+                for (const file of files) {
+                    const digest = await hashFile(file.path);
+                    if (knownHashes.has(digest) || seenInBatch.has(digest)) {
+                        await fsp.unlink(file.path).catch(() => { });
+                        duplicates.push({ originalName: file.originalname, sha256: digest });
+                        continue;
+                    }
+                    seenInBatch.add(digest);
+                    const destPath = path.join(CONFIG.photosDir, file.filename);
+                    await moveFile(file.path, destPath);
+                    uploaded.push({ originalName: file.originalname, filename: file.filename, sha256: digest });
+                }
+            } finally {
+                uploadInProgress = false;
+                await rebuildManifest({ force: true });
+            }
+
+            console.log(`[admin] Upload complete: ${uploaded.length} uploaded, ${duplicates.length} duplicate(s)`);
+            res.status(201).json({
+                ok: true,
+                uploadedCount: uploaded.length,
+                duplicateCount: duplicates.length,
+                duplicates,
+                count: manifest.items.length,
+                version: manifest.version
+            });
+        }
+    );
 
     app.delete('/api/photos/:id', async (req, res) => {
         const entry = idToFile.get(req.params.id);
@@ -385,7 +484,7 @@ function createAdminApp() {
     });
 
     app.post('/api/rescan', async (_req, res) => {
-        await rebuildManifest();
+        await rebuildManifest({ force: true });
         res.json({ ok: true, count: manifest.items.length, version: manifest.version });
     });
 
@@ -405,7 +504,7 @@ function createAdminApp() {
 
 async function start() {
     await ensureDirectories();
-    await rebuildManifest();
+    await rebuildManifest({ force: true });
 
     chokidar
         .watch(CONFIG.photosDir, { ignoreInitial: true, depth: 0 })

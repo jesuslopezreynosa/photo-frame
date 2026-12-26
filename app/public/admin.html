@@ -77,6 +77,18 @@
             color: #9ca3af;
         }
 
+        #dupBanner {
+            display: none;
+            margin-bottom: 18px;
+            padding: 12px 14px;
+            border-radius: 8px;
+            background: #2b2111;
+            border: 1px solid #92400e;
+            color: #fde68a;
+            font-size: 0.88rem;
+            line-height: 1.4;
+        }
+
         .grid {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
@@ -90,6 +102,10 @@
             overflow: hidden;
             display: flex;
             flex-direction: column;
+        }
+
+        .card.is-duplicate {
+            border-color: #d97706;
         }
 
         .card img {
@@ -116,6 +132,17 @@
             font-weight: 500;
         }
 
+        .dup {
+            display: inline-block;
+            align-self: flex-start;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: #451a03;
+            color: #fcd34d;
+            font-size: 0.72rem;
+            font-weight: 600;
+        }
+
         .row {
             display: flex;
             justify-content: space-between;
@@ -139,11 +166,13 @@
         </div>
     </header>
 
+    <div id="dupBanner" role="status"></div>
     <main class="grid" id="grid"></main>
 
     <script>
         const grid = document.getElementById('grid');
         const statusEl = document.getElementById('status');
+        const dupBanner = document.getElementById('dupBanner');
         const fileInput = document.getElementById('fileInput');
         const rescanBtn = document.getElementById('rescanBtn');
 
@@ -152,19 +181,46 @@
             return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
         }
 
-        async function loadPhotos() {
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#39;');
+        }
+
+        function renderDuplicateBanner(duplicates) {
+            const list = Array.isArray(duplicates) ? duplicates : [];
+            if (list.length === 0) {
+                dupBanner.style.display = 'none';
+                dupBanner.textContent = '';
+                return;
+            }
+            const names = list.map((d) => escapeHtml(d.originalName || d.filename || 'unknown')).join(', ');
+            dupBanner.innerHTML = `Skipped ${list.length} duplicate file(s) during upload: ${names}`;
+            dupBanner.style.display = 'block';
+        }
+
+        async function loadPhotos(summaryPrefix = '') {
             const res = await fetch('/api/photos', { cache: 'no-store' });
             const data = await res.json();
-            statusEl.textContent = `${data.items.length} photos · version ${data.version}`;
+            const items = Array.isArray(data.items) ? data.items : [];
+            const dupCount = items.filter((item) => Boolean(item.duplicateOf)).length;
+            const baseText = `${items.length} photos · ${dupCount} duplicates · version ${data.version}`;
+            statusEl.textContent = summaryPrefix ? `${summaryPrefix} — ${baseText}` : baseText;
             grid.innerHTML = '';
 
-            for (const item of data.items) {
+            for (const item of items) {
                 const card = document.createElement('div');
-                card.className = 'card';
+                card.className = item.duplicateOf ? 'card is-duplicate' : 'card';
+                const safeName = escapeHtml(item.filename);
+                const safeDup = item.duplicateOf ? escapeHtml(item.duplicateOf) : '';
                 card.innerHTML = `
-          <img src="/api/thumb/${item.id}" alt="" loading="lazy">
+          <img src="/api/thumb/${encodeURIComponent(item.id)}" alt="" loading="lazy">
           <div class="meta">
-            <div class="filename" title="${item.filename}">${item.filename}</div>
+            <div class="filename" title="${safeName}">${safeName}</div>
+            ${safeDup ? `<div class="dup" title="Matches ${safeDup}">Duplicate of ${safeDup}</div>` : ''}
             <div class="row">
               <span>${item.width || '?'}×${item.height || '?'} · ${formatSize(item.sizeBytes)}</span>
               <button class="danger" type="button">Delete</button>
@@ -173,7 +229,7 @@
         `;
                 card.querySelector('button').addEventListener('click', async () => {
                     if (!confirm(`Delete ${item.filename}?`)) return;
-                    const delRes = await fetch(`/api/photos/${item.id}`, { method: 'DELETE' });
+                    const delRes = await fetch(`/api/photos/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
                     if (!delRes.ok) alert('Delete failed');
                     await loadPhotos();
                 });
@@ -187,17 +243,27 @@
             for (const file of fileInput.files) {
                 formData.append('photos', file);
             }
+            renderDuplicateBanner([]);
             statusEl.textContent = `Uploading ${fileInput.files.length} file(s)…`;
             const res = await fetch('/api/upload', { method: 'POST', body: formData });
+            const payload = await res.json().catch(() => ({ error: 'Upload failed' }));
             fileInput.value = '';
             if (!res.ok) {
-                const err = await res.json().catch(() => ({ error: 'Upload failed' }));
-                alert(err.error || 'Upload failed');
+                alert(payload.error || 'Upload failed');
+                await loadPhotos();
+                return;
             }
-            await loadPhotos();
+            const duplicates = Array.isArray(payload.duplicates) ? payload.duplicates : [];
+            const uploadedCount = Number.isFinite(payload.uploadedCount) ? payload.uploadedCount : 0;
+            renderDuplicateBanner(duplicates);
+            const prefix = duplicates.length
+                ? `Uploaded ${uploadedCount}, skipped ${duplicates.length} duplicate(s)`
+                : `Uploaded ${uploadedCount} file(s)`;
+            await loadPhotos(prefix);
         });
 
         rescanBtn.addEventListener('click', async () => {
+            renderDuplicateBanner([]);
             statusEl.textContent = 'Rescanning…';
             await fetch('/api/rescan', { method: 'POST' });
             await loadPhotos();
