@@ -1,0 +1,32 @@
+services:
+    photoframe:
+        image: node:22-alpine
+        container_name: photoframe
+        working_dir: /app
+        environment:
+            KIOSK_PORT: "8080"
+            ADMIN_PORT: "8081"
+            PHOTOS_DIR: "/data/photos"
+            CACHE_DIR: "/data/cache"
+            NPM_CONFIG_CACHE: "/data/.npm-cache"
+            FRAME_KIOSK_TOKEN: "REPLACE_WITH_LONG_RANDOM_TOKEN"
+            MAX_UPLOAD_MB: "30"
+        command:
+            - sh
+            - -c
+            - |
+                set -eu
+                mkdir -p /data/photos /data/cache /data/.npm-cache /app/node_modules
+                if [ ! -f /app/node_modules/.install-stamp ] || [ /app/package.json -nt /app/node_modules/.install-stamp ]; then
+                  npm install --omit=dev --no-audit --no-fund
+                  touch /app/node_modules/.install-stamp
+                fi
+                exec node /app/server.js
+        ports:
+            - "8080:8080"
+            - "8081:8081"
+        volumes:
+            - /mnt/tank/apps/photoframe/app:/app
+            - /mnt/tank/apps/photoframe/photos:/data/photos
+            - /mnt/tank/apps/photoframe/cache:/data/cache
+        restart: unless-stopped

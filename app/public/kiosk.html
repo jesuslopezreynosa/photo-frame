@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+        content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Photo Frame</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+            color: #fff;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            cursor: none;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+
+        #stage {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            background: #000;
+        }
+
+        .layer {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            object-position: center;
+            opacity: 0;
+            transition: opacity 1.2s ease-in-out;
+            will-change: opacity;
+        }
+
+        .layer.visible {
+            opacity: 1;
+        }
+
+        #empty {
+            position: absolute;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            color: #666;
+            font-size: 1.1rem;
+            letter-spacing: 0.04em;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="stage">
+        <img id="layerA" class="layer" alt="">
+        <img id="layerB" class="layer" alt="">
+        <div id="empty">No photos loaded</div>
+    </div>
+
+    <script>
+        const SLIDE_INTERVAL_MS = 15000;
+        const params = new URLSearchParams(window.location.search);
+        const authToken = params.get('authentication') || '';
+
+        function withAuth(path, extraParams = {}) {
+            const url = new URL(path, window.location.origin);
+            if (authToken) url.searchParams.set('authentication', authToken);
+            for (const [k, v] of Object.entries(extraParams)) {
+                url.searchParams.set(k, String(v));
+            }
+            return url.toString();
+        }
+
+        function getViewportTarget() {
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            return {
+                w: Math.round(window.innerWidth * dpr),
+                h: Math.round(window.innerHeight * dpr),
+                q: 85
+            };
+        }
+
+        function shuffle(list) {
+            const copy = list.slice();
+            for (let i = copy.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [copy[i], copy[j]] = [copy[j], copy[i]];
+            }
+            return copy;
+        }
+
+        let items = [];
+        let queue = [];
+        let currentVersion = null;
+        let activeLayer = document.getElementById('layerA');
+        let standbyLayer = document.getElementById('layerB');
+        const emptyEl = document.getElementById('empty');
+        let slideTimer = null;
+        let currentPhotoId = null;
+
+        function nextPhoto() {
+            if (items.length === 0) return null;
+            if (queue.length === 0) {
+                queue = shuffle(items);
+                if (queue.length > 1 && queue[0].id === currentPhotoId) {
+                    queue.push(queue.shift());
+                }
+            }
+            return queue.shift();
+        }
+
+        function photoUrl(item) {
+            const { w, h, q } = getViewportTarget();
+            return withAuth(`/api/photo/${item.id}`, { w, h, q });
+        }
+
+        function showNextSlide() {
+            const next = nextPhoto();
+            if (!next) {
+                activeLayer.classList.remove('visible');
+                standbyLayer.classList.remove('visible');
+                emptyEl.style.display = 'flex';
+                return;
+            }
+            emptyEl.style.display = 'none';
+
+            const url = photoUrl(next);
+            standbyLayer.onload = () => {
+                standbyLayer.classList.add('visible');
+                activeLayer.classList.remove('visible');
+                const temp = activeLayer;
+                activeLayer = standbyLayer;
+                standbyLayer = temp;
+                currentPhotoId = next.id;
+            };
+            standbyLayer.onerror = () => {
+                currentPhotoId = next.id;
+            };
+            standbyLayer.src = url;
+        }
+
+        function restartSlideshow() {
+            if (slideTimer) clearInterval(slideTimer);
+            showNextSlide();
+            slideTimer = setInterval(showNextSlide, SLIDE_INTERVAL_MS);
+        }
+
+        async function fetchManifest() {
+            const res = await fetch(withAuth('/api/manifest'), { cache: 'no-store' });
+            if (!res.ok) throw new Error(`Manifest fetch failed: ${res.status}`);
+            const data = await res.json();
+            if (data.version === currentVersion) return;
+
+            const wasEmpty = items.length === 0;
+            currentVersion = data.version;
+            items = data.items || [];
+            queue = shuffle(items);
+
+            const currentStillExists = items.some((i) => i.id === currentPhotoId);
+            if (wasEmpty || !currentStillExists) {
+                restartSlideshow();
+            }
+        }
+
+        function connectEvents() {
+            const es = new EventSource(withAuth('/events'));
+            es.addEventListener('sync', () => {
+                fetchManifest().catch((err) => console.error(err));
+            });
+            es.onerror = () => {
+                es.close();
+                setTimeout(connectEvents, 5000);
+            };
+        }
+
+        fetchManifest()
+            .then(() => {
+                connectEvents();
+            })
+            .catch((err) => console.error(err));
+    </script>
+</body>
+
+</html>
