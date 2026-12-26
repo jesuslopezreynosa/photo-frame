@@ -1,0 +1,123 @@
+# REDACTED_ADMIN_HOST {
+# 	# Lock admin down (prefer SSO/forward_auth or LAN/VPN allowlist in production)
+# 	basic_auth {
+# 		admin $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD
+# 	}
+# 	reverse_proxy photoframe:8080
+# }
+
+# REDACTED_KIOSK_HOST {
+# 	# First visit: https://frame.example.com/?kiosk_token=<LONG_RANDOM_TOKEN>
+# 	# Sets a long-lived cookie and strips the token from the URL.
+# 	@has_query_token expression `{query.kiosk_token} == env("KIOSK_TOKEN")`
+# 	handle @has_query_token {
+# 		header Set-Cookie "kiosk_auth={query.kiosk_token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000"
+# 		redir / 302
+# 	}
+
+# 	@authorized header_regexp Cookie kiosk_auth=^... # Prefer Caddy handle/matcher or forward_auth in real configs
+# 	reverse_proxy photoframe:8080
+# }
+
+# --- PHOTO FRAME KIOSK (PUBLIC INTERNET) ---
+{env.FRAME_DOMAIN} {
+    tls {
+        dns duckdns {env.DUCKDNS_TOKEN} {
+            override_domain {env.DUCKDNS_DOMAIN}
+        }
+        resolvers 1.1.1.1 9.9.9.11
+        propagation_timeout 5m
+    }
+
+    @allowed_countries {
+        ipfilter_geolocation {
+            allow_countries US
+            block_by_default true
+        }
+    }
+
+    @valid_kiosk_token {
+        query authentication={env.FRAME_KIOSK_TOKEN}
+    }
+
+    @kiosk_paths {
+        path / /api/manifest /api/photo/* /events
+    }
+
+    handle @allowed_countries {
+        handle @valid_kiosk_token {
+            handle @kiosk_paths {
+                rate_limit {
+                    zone frame_limit {
+                        key {remote_host}
+                        events 120
+                        window 1m
+                    }
+                }
+
+                reverse_proxy {env.FRAME_IP}:{env.FRAME_KIOSK_PORT} {
+                    flush_interval -1
+                }
+            }
+
+            respond "Not found" 404
+        }
+
+        respond "Unauthorized" 401
+    }
+
+    handle {
+        respond "Access denied" 403
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Frame-Options "DENY"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+        -Via
+    }
+
+    log {
+        output file /var/log/caddy/frame_access.log {
+            roll_size 5mb
+            roll_keep 3
+        }
+        format json
+    }
+}
+
+# --- PHOTO FRAME ADMIN (TAILSCALE ONLY) ---
+{env.FRAME_ADMIN_DOMAIN} {
+    tls {
+        dns duckdns {env.DUCKDNS_TOKEN} {
+            override_domain {env.DUCKDNS_DOMAIN}
+        }
+        resolvers 1.1.1.1 9.9.9.11
+        propagation_timeout 5m
+    }
+
+    @tailscale_only {
+        client_ip 100.64.0.0/10
+    }
+
+    handle @tailscale_only {
+        request_body {
+            max_size 50MB
+        }
+        reverse_proxy {env.FRAME_IP}:{env.FRAME_ADMIN_PORT}
+    }
+
+    handle {
+        respond "Access denied" 403
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Frame-Options "DENY"
+        X-Content-Type-Options "nosniff"
+        -Server
+        -Via
+    }
+}
