@@ -26,6 +26,7 @@
             cursor: none;
             -webkit-user-select: none;
             user-select: none;
+            touch-action: none;
         }
 
         #stage {
@@ -33,6 +34,7 @@
             width: 100vw;
             height: 100vh;
             background: #000;
+            overflow: hidden;
         }
 
         .layer {
@@ -43,8 +45,9 @@
             object-fit: contain;
             object-position: center;
             opacity: 0;
-            transition: opacity 1.2s ease-in-out;
-            will-change: opacity;
+            transition: opacity 1.2s ease-in-out, transform 0.1s ease-out;
+            will-change: opacity, transform;
+            transform-origin: center center;
         }
 
         .layer.visible {
@@ -72,7 +75,7 @@
     </div>
 
     <script>
-        const SLIDE_INTERVAL_MS = 15000;
+        const SLIDE_INTERVAL_MS = 45000;
         const params = new URLSearchParams(window.location.search);
         const authToken = params.get('authentication') || '';
 
@@ -105,12 +108,45 @@
 
         let items = [];
         let queue = [];
+        let history = [];
         let currentVersion = null;
         let activeLayer = document.getElementById('layerA');
         let standbyLayer = document.getElementById('layerB');
         const emptyEl = document.getElementById('empty');
         let slideTimer = null;
         let currentPhotoId = null;
+
+        // Zoom & Pan state
+        let scale = 1;
+        let startScale = 1;
+        let panX = 0;
+        let panY = 0;
+        let startPanX = 0;
+        let startPanY = 0;
+        let initialPinchDist = null;
+        let initialTouchCenter = { x: 0, y: 0 };
+        let isDragging = false;
+
+        // Swipe state
+        let touchStartX = 0;
+        let touchStartY = 0;
+
+        function resetZoom() {
+            scale = 1;
+            panX = 0;
+            panY = 0;
+            if (activeLayer) {
+                activeLayer.style.transform = 'none';
+            }
+            if (standbyLayer) {
+                standbyLayer.style.transform = 'none';
+            }
+        }
+
+        function updateTransform() {
+            if (!activeLayer) return;
+            activeLayer.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+        }
 
         function nextPhoto() {
             if (items.length === 0) return null;
@@ -120,7 +156,21 @@
                     queue.push(queue.shift());
                 }
             }
-            return queue.shift();
+            const next = queue.shift();
+            if (currentPhotoId) {
+                history.push(items.find(i => i.id === currentPhotoId));
+                if (history.length > 50) history.shift();
+            }
+            return next;
+        }
+
+        function prevPhoto() {
+            if (history.length === 0) return null;
+            if (currentPhotoId) {
+                const currentItem = items.find(i => i.id === currentPhotoId);
+                if (currentItem) queue.unshift(currentItem);
+            }
+            return history.pop();
         }
 
         function photoUrl(item) {
@@ -128,9 +178,8 @@
             return withAuth(`/api/photo/${item.id}`, { w, h, q });
         }
 
-        function showNextSlide() {
-            const next = nextPhoto();
-            if (!next) {
+        function loadSlide(item) {
+            if (!item) {
                 activeLayer.classList.remove('visible');
                 standbyLayer.classList.remove('visible');
                 emptyEl.style.display = 'flex';
@@ -138,26 +187,130 @@
             }
             emptyEl.style.display = 'none';
 
-            const url = photoUrl(next);
+            const url = photoUrl(item);
             standbyLayer.onload = () => {
+                resetZoom();
                 standbyLayer.classList.add('visible');
                 activeLayer.classList.remove('visible');
                 const temp = activeLayer;
                 activeLayer = standbyLayer;
                 standbyLayer = temp;
-                currentPhotoId = next.id;
+                currentPhotoId = item.id;
             };
             standbyLayer.onerror = () => {
-                currentPhotoId = next.id;
+                currentPhotoId = item.id;
             };
             standbyLayer.src = url;
         }
 
-        function restartSlideshow() {
+        function showNextSlide() {
+            loadSlide(nextPhoto());
+        }
+
+        function showPrevSlide() {
+            const prev = prevPhoto();
+            if (prev) {
+                loadSlide(prev);
+            }
+        }
+
+        function restartSlideshow(direction = 'next') {
             if (slideTimer) clearInterval(slideTimer);
-            showNextSlide();
+            if (direction === 'next') {
+                showNextSlide();
+            } else {
+                showPrevSlide();
+            }
             slideTimer = setInterval(showNextSlide, SLIDE_INTERVAL_MS);
         }
+
+        // Touch / Gesture Handling
+        const stage = document.getElementById('stage');
+
+        function getDistance(t1, t2) {
+            return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        }
+
+        function getCenter(t1, t2) {
+            return {
+                x: (t1.clientX + t2.clientX) / 2,
+                y: (t1.clientY + t2.clientY) / 2
+            };
+        }
+
+        stage.addEventListener('touchstart', (e) => {
+            if (e.touches.length === 1) {
+                touchStartX = e.touches[0].clientX;
+                touchStartY = e.touches[0].clientY;
+                if (scale > 1) {
+                    isDragging = true;
+                    startPanX = panX;
+                    startPanY = panY;
+                }
+            } else if (e.touches.length === 2) {
+                isDragging = false;
+                initialPinchDist = getDistance(e.touches[0], e.touches[1]);
+                initialTouchCenter = getCenter(e.touches[0], e.touches[1]);
+                startScale = scale;
+                startPanX = panX;
+                startPanY = panY;
+            }
+        }, { passive: false });
+
+        stage.addEventListener('touchmove', (e) => {
+            if (e.touches.length === 1 && isDragging && scale > 1) {
+                e.preventDefault();
+                const dx = e.touches[0].clientX - touchStartX;
+                const dy = e.touches[0].clientY - touchStartY;
+                panX = startPanX + dx;
+                panY = startPanY + dy;
+                updateTransform();
+            } else if (e.touches.length === 2) {
+                e.preventDefault();
+                const dist = getDistance(e.touches[0], e.touches[1]);
+                const center = getCenter(e.touches[0], e.touches[1]);
+
+                const newScale = Math.max(1, Math.min(startScale * (dist / initialPinchDist), 5));
+
+                // Adjust pan to zoom into pinch center
+                const scaleRatio = newScale / scale;
+                panX = center.x - (center.x - panX) * scaleRatio;
+                panY = center.y - (center.y - panY) * scaleRatio;
+
+                scale = newScale;
+                if (scale === 1) {
+                    panX = 0;
+                    panY = 0;
+                }
+                updateTransform();
+            }
+        }, { passive: false });
+
+        stage.addEventListener('touchend', (e) => {
+            if (e.touches.length === 0) {
+                if (!isDragging && scale === 1) {
+                    // Evaluate swipe
+                    if (e.changedTouches.length === 1) {
+                        const touchEndX = e.changedTouches[0].clientX;
+                        const touchEndY = e.changedTouches[0].clientY;
+                        const dx = touchEndX - touchStartX;
+                        const dy = touchEndY - touchStartY;
+
+                        if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 50) {
+                            if (dx < 0) {
+                                // Swipe left -> next photo
+                                restartSlideshow('next');
+                            } else {
+                                // Swipe right -> previous photo
+                                restartSlideshow('prev');
+                            }
+                        }
+                    }
+                }
+                isDragging = false;
+                initialPinchDist = null;
+            }
+        });
 
         async function fetchManifest() {
             const res = await fetch(withAuth('/api/manifest'), { cache: 'no-store' });
@@ -172,7 +325,7 @@
 
             const currentStillExists = items.some((i) => i.id === currentPhotoId);
             if (wasEmpty || !currentStillExists) {
-                restartSlideshow();
+                restartSlideshow('next');
             }
         }
 
