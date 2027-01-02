@@ -1,11 +1,12 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
+import crypto from 'node:crypto';
+import decodeHeic from 'heic-decode';
 import express from 'express';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import multer from 'multer';
+import path from 'node:path';
 import sharp from 'sharp';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -107,6 +108,16 @@ function hashFile(filePath) {
     });
 }
 
+function parseExifDateToIso(exifBuffer) {
+    if (!Buffer.isBuffer(exifBuffer) || exifBuffer.length === 0) return null;
+    const text = exifBuffer.toString('latin1');
+    const match = text.match(/(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+    if (!match) return null;
+    const [, y, m, d, hh, mm, ss] = match;
+    const iso = `${y}-${m}-${d}T${hh}:${mm}:${ss}Z`;
+    return Number.isNaN(Date.parse(iso)) ? null : iso;
+}
+
 async function rebuildManifestUnlocked() {
     let entries;
     try {
@@ -135,7 +146,20 @@ async function rebuildManifestUnlocked() {
                 console.warn(`[manifest] Skipping 0-byte file: ${entry.name}`);
                 continue;
             }
-            const meta = await sharp(fullPath, { failOn: 'none' }).metadata();
+
+            let meta = {};
+            try {
+                meta = await sharp(fullPath, { failOn: 'none' }).metadata();
+            } catch (metaErr) {
+                if (ext !== '.heic' && ext !== '.heif') throw metaErr;
+                try {
+                    const decoded = await decodeHeic({ buffer: await fsp.readFile(fullPath) });
+                    meta = { width: decoded.width, height: decoded.height };
+                } catch {
+                    meta = {};
+                }
+            }
+
             const contentHash = await hashFile(fullPath);
             const id = generatePhotoId(entry.name);
             const duplicateOf = hashToFirstId.get(contentHash) || null;
@@ -145,6 +169,7 @@ async function rebuildManifestUnlocked() {
             const orientation = (meta.width && meta.height)
                 ? (meta.width >= meta.height ? 'landscape' : 'portrait')
                 : 'unknown';
+            const capturedAt = parseExifDateToIso(meta.exif) || stat.mtime.toISOString();
 
             nextMap.set(id, { filename: entry.name, fullPath });
             nextHashes.add(contentHash);
@@ -157,6 +182,7 @@ async function rebuildManifestUnlocked() {
                 height: meta.height || null,
                 orientation,
                 sizeBytes: stat.size,
+                capturedAt,
                 updatedAt: stat.mtime.toISOString()
             });
         } catch (err) {
@@ -165,7 +191,11 @@ async function rebuildManifestUnlocked() {
         }
     }
 
-    nextItems.sort((a, b) => a.filename.localeCompare(b.filename));
+    nextItems.sort((a, b) => {
+        const timeDiff = Date.parse(b.capturedAt) - Date.parse(a.capturedAt);
+        if (timeDiff !== 0) return timeDiff;
+        return a.filename.localeCompare(b.filename);
+    });
     idToFile = nextMap;
     libraryHashes = nextHashes;
     manifest = {
@@ -247,13 +277,38 @@ async function getResizedImagePath(id, requestedWidth, requestedHeight, quality,
             .resize({ width: w, height: h, fit: 'inside', withoutEnlargement: true })
             .webp({ quality: q })
             .toFile(tempPath);
+    } catch (sharpErr) {
+        const ext = path.extname(entry.fullPath).toLowerCase();
+        if (ext !== '.heic' && ext !== '.heif') {
+            await fsp.unlink(tempPath).catch(() => { });
+            console.error(`[cache] sharp/rename failed for id=${cleanId}:`, sharpErr);
+            throw sharpErr;
+        }
 
+        try {
+            const inputBuf = await fsp.readFile(entry.fullPath);
+            const { width, height, data } = await decodeHeic({ buffer: inputBuf });
+            await sharp(Buffer.from(data), {
+                raw: { width, height, channels: 4 }
+            })
+                .rotate()
+                .resize({ width: w, height: h, fit: 'inside', withoutEnlargement: true })
+                .webp({ quality: q })
+                .toFile(tempPath);
+        } catch (heicErr) {
+            await fsp.unlink(tempPath).catch(() => { });
+            console.error(`[cache] HEIC fallback failed for id=${cleanId}:`, heicErr);
+            throw heicErr;
+        }
+    }
+
+    try {
         await fsp.rename(tempPath, cachePath);
         const finalStat = await fsp.stat(cachePath);
         return finalStat.size > 0 ? cachePath : null;
     } catch (err) {
         await fsp.unlink(tempPath).catch(() => { });
-        console.error(`[cache] sharp/rename failed for id=${cleanId}:`, err);
+        console.error(`[cache] rename failed for id=${cleanId}:`, err);
         throw err;
     }
 }

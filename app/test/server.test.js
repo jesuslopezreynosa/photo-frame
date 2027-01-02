@@ -366,4 +366,54 @@ describe('TrueNAS Photo Frame — Functional & Security Suite', () => {
             assert.equal(matches.filter((m) => m.duplicateOf !== null).length, 1);
         });
     });
+
+    describe('7. Requested Feature Regressions', () => {
+        test('orders manifest items newest to oldest using capturedAt metadata', async () => {
+            const olderBuf = await createTempImageBuffer({ r: 30, g: 30, b: 30 });
+            const newerBuf = await createTempImageBuffer({ r: 230, g: 230, b: 230 });
+            const olderPath = path.join(photosDir, 'order_older.png');
+            const newerPath = path.join(photosDir, 'order_newer.png');
+
+            await fs.writeFile(olderPath, olderBuf);
+            await fs.writeFile(newerPath, newerBuf);
+
+            const tOlder = new Date('2025-01-01T00:00:00Z');
+            const tNewer = new Date('2026-06-01T00:00:00Z');
+            await fs.utimes(olderPath, tOlder, tOlder);
+            await fs.utimes(newerPath, tNewer, tNewer);
+
+            const rescanRes = await fetch(`${adminBase}/api/rescan`, { method: 'POST' });
+            assert.equal(rescanRes.status, 200);
+
+            const data = await (await fetch(`${adminBase}/api/photos`)).json();
+            const olderItem = data.items.find((i) => i.filename === 'order_older.png');
+            const newerItem = data.items.find((i) => i.filename === 'order_newer.png');
+
+            assert.ok(olderItem && newerItem);
+            assert.equal(typeof olderItem.capturedAt, 'string');
+            assert.equal(typeof newerItem.capturedAt, 'string');
+            assert.ok(data.items.indexOf(newerItem) < data.items.indexOf(olderItem));
+        });
+
+        test('admin UI filters duplicateOf items and includes upload spinner and HEIC accept attribute', async () => {
+            const adminHtmlPath = path.resolve(__dirname, '../public/admin.html');
+            const html = await fs.readFile(adminHtmlPath, 'utf8');
+
+            assert.match(html, /accept="image\/\*,\.heic,\.heif"/);
+            assert.match(html, /id="uploadSpinner"/);
+            assert.match(html, /\.uploading\s+\.spinner/);
+            assert.match(html, /const visibleItems = items\.filter\(\(item\) => !item\.duplicateOf\)/);
+            assert.match(html, /for \(const item of visibleItems\)/);
+        });
+
+        test('accepts .heic upload without server error', async () => {
+            const heicStub = Buffer.from('ftypheic', 'utf8');
+            const res = await uploadFiles(adminBase, [
+                { name: 'sample.heic', buffer: heicStub, type: 'image/heic' }
+            ]);
+            assert.equal(res.status, 201);
+            const payload = await res.json();
+            assert.equal(payload.ok, true);
+        });
+    });
 });

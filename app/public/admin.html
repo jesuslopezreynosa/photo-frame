@@ -148,6 +148,38 @@
             justify-content: space-between;
             align-items: center;
         }
+
+        .upload-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .spinner {
+            display: none;
+            width: 16px;
+            height: 16px;
+            border: 2px solid #374151;
+            border-top-color: #60a5fa;
+            border-radius: 50%;
+            animation: spin 0.75s linear infinite;
+        }
+
+        .uploading .spinner {
+            display: inline-block;
+        }
+
+        .uploading .file-label,
+        .uploading #rescanBtn {
+            opacity: 0.65;
+            pointer-events: none;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
     </style>
 </head>
 
@@ -158,10 +190,13 @@
             <div id="status">Loading…</div>
         </div>
         <div class="controls">
-            <label class="file-label">
-                Upload Photos
-                <input id="fileInput" type="file" accept="image/*" multiple>
-            </label>
+            <div class="upload-wrap" id="uploadWrap">
+                <label class="file-label">
+                    Upload Photos
+                    <input id="fileInput" type="file" accept="image/*,.heic,.heif" multiple>
+                </label>
+                <span class="spinner" id="uploadSpinner" aria-hidden="true"></span>
+            </div>
             <button class="secondary" id="rescanBtn" type="button">Rescan Disk</button>
         </div>
     </header>
@@ -175,6 +210,7 @@
         const dupBanner = document.getElementById('dupBanner');
         const fileInput = document.getElementById('fileInput');
         const rescanBtn = document.getElementById('rescanBtn');
+        const uploadWrap = document.getElementById('uploadWrap');
 
         function formatSize(bytes) {
             if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -206,27 +242,28 @@
             const res = await fetch('/api/photos', { cache: 'no-store' });
             const data = await res.json();
             const items = Array.isArray(data.items) ? data.items : [];
-            const dupCount = items.filter((item) => Boolean(item.duplicateOf)).length;
+            const visibleItems = items.filter((item) => !item.duplicateOf);
+            const dupCount = items.length - visibleItems.length;
             const baseText = `${items.length} photos · ${dupCount} duplicates · version ${data.version}`;
             statusEl.textContent = summaryPrefix ? `${summaryPrefix} — ${baseText}` : baseText;
             grid.innerHTML = '';
 
-            for (const item of items) {
+            for (const item of visibleItems) {
                 const card = document.createElement('div');
                 card.className = item.duplicateOf ? 'card is-duplicate' : 'card';
                 const safeName = escapeHtml(item.filename);
                 const safeDup = item.duplicateOf ? escapeHtml(item.duplicateOf) : '';
                 card.innerHTML = `
-          <img src="/api/thumb/${encodeURIComponent(item.id)}" alt="" loading="lazy">
-          <div class="meta">
-            <div class="filename" title="${safeName}">${safeName}</div>
-            ${safeDup ? `<div class="dup" title="Matches ${safeDup}">Duplicate of ${safeDup}</div>` : ''}
-            <div class="row">
-              <span>${item.width || '?'}×${item.height || '?'} · ${formatSize(item.sizeBytes)}</span>
-              <button class="danger" type="button">Delete</button>
-            </div>
-          </div>
-        `;
+                    <img src="/api/thumb/${encodeURIComponent(item.id)}" alt="" loading="lazy">
+                    <div class="meta">
+                        <div class="filename" title="${safeName}">${safeName}</div>
+                        ${safeDup ? `<div class="dup" title="Matches ${safeDup}">Duplicate of ${safeDup}</div>` : ''}
+                        <div class="row">
+                        <span>${item.width || '?'}×${item.height || '?'} · ${formatSize(item.sizeBytes)}</span>
+                        <button class="danger" type="button">Delete</button>
+                        </div>
+                    </div>
+                `;
                 card.querySelector('button').addEventListener('click', async () => {
                     if (!confirm(`Delete ${item.filename}?`)) return;
                     const delRes = await fetch(`/api/photos/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
@@ -237,6 +274,12 @@
             }
         }
 
+        function setUploading(active) {
+            uploadWrap.classList.toggle('uploading', active);
+            fileInput.disabled = active;
+            rescanBtn.disabled = active;
+        }
+
         fileInput.addEventListener('change', async () => {
             if (!fileInput.files.length) return;
             const formData = new FormData();
@@ -245,21 +288,26 @@
             }
             renderDuplicateBanner([]);
             statusEl.textContent = `Uploading ${fileInput.files.length} file(s)…`;
-            const res = await fetch('/api/upload', { method: 'POST', body: formData });
-            const payload = await res.json().catch(() => ({ error: 'Upload failed' }));
-            fileInput.value = '';
-            if (!res.ok) {
-                alert(payload.error || 'Upload failed');
-                await loadPhotos();
-                return;
+            setUploading(true);
+            try {
+                const res = await fetch('/api/upload', { method: 'POST', body: formData });
+                const payload = await res.json().catch(() => ({ error: 'Upload failed' }));
+                fileInput.value = '';
+                if (!res.ok) {
+                    alert(payload.error || 'Upload failed');
+                    await loadPhotos();
+                    return;
+                }
+                const duplicates = Array.isArray(payload.duplicates) ? payload.duplicates : [];
+                const uploadedCount = Number.isFinite(payload.uploadedCount) ? payload.uploadedCount : 0;
+                renderDuplicateBanner(duplicates);
+                const prefix = duplicates.length
+                    ? `Uploaded ${uploadedCount}, skipped ${duplicates.length} duplicate(s)`
+                    : `Uploaded ${uploadedCount} file(s)`;
+                await loadPhotos(prefix);
+            } finally {
+                setUploading(false);
             }
-            const duplicates = Array.isArray(payload.duplicates) ? payload.duplicates : [];
-            const uploadedCount = Number.isFinite(payload.uploadedCount) ? payload.uploadedCount : 0;
-            renderDuplicateBanner(duplicates);
-            const prefix = duplicates.length
-                ? `Uploaded ${uploadedCount}, skipped ${duplicates.length} duplicate(s)`
-                : `Uploaded ${uploadedCount} file(s)`;
-            await loadPhotos(prefix);
         });
 
         rescanBtn.addEventListener('click', async () => {

@@ -20,7 +20,7 @@
 # }
 
 # --- PHOTO FRAME KIOSK (PUBLIC INTERNET) ---
-{env.FRAME_DOMAIN} {
+{env.FRAME_KIOSK_DOMAIN} {
     tls {
         dns duckdns {env.DUCKDNS_TOKEN} {
             override_domain {env.DUCKDNS_DOMAIN}
